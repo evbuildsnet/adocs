@@ -20,6 +20,7 @@ describe("discovery", () => {
   test("detects supported instruction file names", () => {
     expect(isInstructionFilePath("AGENTS.md")).toBe(true);
     expect(isInstructionFilePath("nested/CLAUDE.md")).toBe(true);
+    expect(isInstructionFilePath("nested/GEMINI.md")).toBe(true);
     expect(isInstructionFilePath("README.md")).toBe(false);
   });
 

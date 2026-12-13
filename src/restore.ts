@@ -15,8 +15,8 @@ import {
   setManagedLocalExcludeEntries,
 } from "./git";
 import {
-  combineExcludeEntries,
-  listOverrideStates,
+  sharedExcludeEntries,
+  withOverrideLock,
   readOverrideState,
   removeOverrideState,
   type OverrideState,
@@ -76,7 +76,6 @@ async function planStateRestore(
     await assertNoSymlinkParents(root, writtenPath);
   }
   const removedOverridePaths = await existingPaths(writtenPaths);
-  const remainingStates = (await listOverrideStates(repositoryRoot)).filter((candidate) => candidate.scopePath !== scopePath);
 
   return {
     dryRun,
@@ -88,7 +87,7 @@ async function planStateRestore(
     restoredTargets,
     removedOverridePaths,
     preservedSkipWorktreeTargets: state.preexistingSkipWorktreeTargets.filter((target) => restoredTargets.includes(target)),
-    excludeEntries: combineExcludeEntries(remainingStates),
+    excludeEntries: await sharedExcludeEntries(repositoryRoot, scopePath),
   };
 }
 
@@ -108,7 +107,10 @@ async function planLegacyRestore(
     throw new Error(`No active adocs override found under ${root}`);
   }
 
-  const instructionTargets = listTrackedInstructionFiles(repositoryRoot, scopePath, true);
+  // Legacy versions had no per-worktree manifest and never managed Gemini.
+  assertSingleWorktree(repositoryRoot);
+  const instructionTargets = listTrackedInstructionFiles(repositoryRoot, scopePath, true)
+    .filter((target) => path.basename(target) !== "GEMINI.md");
   if (instructionTargets.length === 0) {
     throw new Error(`No tracked instruction files found under ${root}`);
   }
@@ -125,7 +127,6 @@ async function planLegacyRestore(
   }
   const removalCandidates = ["AGENTS.md", "CLAUDE.md", ".claude", ".codex"]
     .map((name) => path.join(root, name));
-  const states = await listOverrideStates(repositoryRoot);
 
   return {
     dryRun,
@@ -136,14 +137,13 @@ async function planLegacyRestore(
     restoredTargets,
     removedOverridePaths: await existingPaths(removalCandidates),
     preservedSkipWorktreeTargets: [],
-    excludeEntries: combineExcludeEntries(states),
+    excludeEntries: await sharedExcludeEntries(repositoryRoot, scopePath),
   };
 }
 
 export async function planRestore(options: RestoreOptions): Promise<RestorePlan> {
   const root = await fs.realpath(path.resolve(options.root));
   const repositoryRoot = resolveRepositoryRoot(root);
-  assertSingleWorktree(repositoryRoot);
   const scopePath = getScopePath(repositoryRoot, root);
   const state = await readOverrideState(repositoryRoot, scopePath);
   return state
@@ -157,6 +157,10 @@ function publicResult(plan: RestorePlan): RestoreResult {
 }
 
 export async function restoreOverride(options: RestoreOptions): Promise<RestoreResult> {
+  return withOverrideLock(options.root, options.dryRun, () => runRestore(options));
+}
+
+async function runRestore(options: RestoreOptions): Promise<RestoreResult> {
   const plan = await planRestore(options);
   if (plan.dryRun) {
     return publicResult(plan);
@@ -169,10 +173,10 @@ export async function restoreOverride(options: RestoreOptions): Promise<RestoreR
   restoreTrackedFiles(plan.repositoryRoot, plan.restoredTargets);
   markSkipWorktree(plan.repositoryRoot, plan.preservedSkipWorktreeTargets);
 
+  await setManagedLocalExcludeEntries(plan.repositoryRoot, plan.excludeEntries);
   if (plan.state) {
     await removeOverrideState(plan.repositoryRoot, plan.scopePath);
   }
-  await setManagedLocalExcludeEntries(plan.repositoryRoot, plan.excludeEntries);
 
   return publicResult(plan);
 }

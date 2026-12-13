@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { resolveGitPath } from "./git";
+import { setTimeout as delay } from "node:timers/promises";
+import { resolveCommonGitDirectory, resolveGitPath } from "./git";
 
 export const OVERRIDE_STATE_VERSION = 1 as const;
 
@@ -68,7 +69,10 @@ export async function readOverrideState(repositoryRoot: string, scopePath: strin
 }
 
 export async function listOverrideStates(repositoryRoot: string): Promise<OverrideState[]> {
-  const directory = getStateDirectory(repositoryRoot);
+  return readStates(getStateDirectory(repositoryRoot));
+}
+
+async function readStates(directory: string): Promise<OverrideState[]> {
   let names: string[];
 
   try {
@@ -107,6 +111,53 @@ export async function removeOverrideState(repositoryRoot: string, scopePath: str
   }
 }
 
-export function combineExcludeEntries(states: OverrideState[]): string[] {
-  return [...new Set(states.flatMap((state) => state.excludeEntries))].sort();
+// Only info/exclude is shared. A scope in another checkout can have the
+// same name, so replace the current checkout's contribution by directory.
+export async function sharedExcludeEntries(
+  repositoryRoot: string,
+  scopePath: string,
+  replacement: string[] = [],
+): Promise<string[]> {
+  const common = resolveCommonGitDirectory(repositoryRoot);
+  const current = getStateDirectory(repositoryRoot);
+  const linked = path.join(common, "worktrees");
+  const worktrees = await fs.readdir(linked, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const directories = [
+    path.join(common, "adocs"),
+    ...worktrees.filter((entry) => entry.isDirectory()).map((entry) => path.join(linked, entry.name, "adocs")),
+  ];
+  const entries = new Set(replacement);
+  for (const directory of directories) {
+    for (const state of await readStates(directory)) {
+      if (directory === current && state.scopePath === scopePath) continue;
+      for (const entry of state.excludeEntries) entries.add(entry);
+    }
+  }
+  return [...entries].sort();
+}
+
+// Serialize the whole read/modify/write sequence, including the manifest
+// snapshot. Multiple agents may initialize worktrees at the same time.
+export async function withOverrideLock<T>(root: string, dryRun: boolean | undefined, action: () => Promise<T>): Promise<T> {
+  if (dryRun) return action();
+  const lock = path.join(resolveCommonGitDirectory(root), "adocs.lock");
+  const deadline = Date.now() + 10_000;
+  while (true) {
+    try {
+      await fs.mkdir(lock);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for adocs lock: ${lock}`);
+      await delay(50);
+    }
+  }
+  try {
+    return await action();
+  } finally {
+    await fs.rmdir(lock);
+  }
 }

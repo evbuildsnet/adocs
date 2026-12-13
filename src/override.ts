@@ -2,11 +2,10 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { MANAGED_ARTIFACTS, type ManagedArtifact } from "./artifacts";
 import {
-  OVERRIDE_FILE_NAMES,
+  INSTRUCTION_FILES,
   SOURCE_OVERRIDE_FILE_NAME,
 } from "./constants";
 import {
-  assertSingleWorktree,
   getManagedLocalExcludeEntries,
   getScopePath,
   listAssumeUnchangedFiles,
@@ -22,7 +21,8 @@ import {
 } from "./git";
 import {
   OVERRIDE_STATE_VERSION,
-  combineExcludeEntries,
+  sharedExcludeEntries,
+  withOverrideLock,
   getOverrideStatePath,
   listOverrideStates,
   readOverrideState,
@@ -145,7 +145,7 @@ async function getSourceArtifacts(sourceRoot: string, root: string): Promise<Sou
 function getLocalExcludeEntries(scopePath: string): string[] {
   const prefix = scopePath && scopePath !== "." ? `${scopePath}/` : "";
   return [
-    ...OVERRIDE_FILE_NAMES.map((name) => `${prefix}${name}`),
+    ...INSTRUCTION_FILES.map((name) => `${prefix}${name}`),
     ...MANAGED_ARTIFACTS.map((artifact) => {
       const suffix = artifact.kind === "directory" ? "/" : "";
       return `${prefix}${artifact.path}${suffix}`;
@@ -155,7 +155,7 @@ function getLocalExcludeEntries(scopePath: string): string[] {
 
 async function listExistingManagedPaths(root: string): Promise<string[]> {
   const candidates = [
-    ...OVERRIDE_FILE_NAMES.map((name) => path.join(root, name)),
+    ...INSTRUCTION_FILES.map((name) => path.join(root, name)),
     ...MANAGED_ARTIFACTS.map((artifact) => path.join(root, artifact.path)),
   ];
   const existing = await Promise.all(candidates.map(async (candidate) => (await pathExists(candidate)) ? candidate : undefined));
@@ -188,7 +188,6 @@ function scopesOverlap(left: string, right: string): boolean {
 export async function planOverride(options: OverrideOptions): Promise<OverridePlan> {
   const root = await fs.realpath(path.resolve(options.root));
   const repositoryRoot = resolveRepositoryRoot(root);
-  assertSingleWorktree(repositoryRoot);
   const scopePath = getScopePath(repositoryRoot, root);
   const sourceRoot = await resolveSourceDirectory(options.source);
 
@@ -236,19 +235,30 @@ export async function planOverride(options: OverrideOptions): Promise<OverridePl
   const sourceInstructionContents = await readOptionalFile(path.join(sourceRoot, SOURCE_OVERRIDE_FILE_NAME));
   const sourceArtifacts = await getSourceArtifacts(sourceRoot, root);
   const managedRemovalPaths = await listExistingManagedPaths(root);
+  // A newly supported instruction file may already contain personal notes.
+  const owned = new Set([...skippedTargets, ...(existingState?.writtenPaths ?? [])]);
+  for (const name of INSTRUCTION_FILES) {
+    const target = path.join(root, name);
+    const relative = path.posix.join(scopePath, name);
+    if (managedRemovalPaths.includes(target) && !owned.has(relative)) {
+      throw new Error(`Refusing to overwrite untracked instruction file: ${target}`);
+    }
+  }
   const removedPaths = [...new Set([
     ...skippedTargets.map((target) => path.join(repositoryRoot, target)),
     ...managedRemovalPaths,
   ])].sort();
   const writtenPaths = [
-    ...(sourceInstructionContents === undefined ? [] : OVERRIDE_FILE_NAMES.map((name) => path.join(root, name))),
+    ...(sourceInstructionContents === undefined ? [] : INSTRUCTION_FILES.map((name) => path.join(root, name))),
     ...sourceArtifacts.map(({ destinationPath }) => destinationPath),
   ].sort();
   const excludeEntries = getLocalExcludeEntries(scopePath);
-  const detectedSkipWorktreeTargets = listSkipWorktreeFiles(repositoryRoot, skippedTargets);
-  const conflictingSkipWorktreeTargets = existingState ? [] : detectedSkipWorktreeTargets;
-  const conflictingAssumeUnchangedTargets = existingState ? [] : listAssumeUnchangedFiles(repositoryRoot, skippedTargets);
-  const modifiedTargets = existingState ? [] : listModifiedFiles(repositoryRoot, skippedTargets);
+  // Reapplying an older override can introduce newly managed files.
+  const previous = new Set(existingState?.trackedTargets);
+  const newTargets = skippedTargets.filter((target) => !previous.has(target));
+  const conflictingSkipWorktreeTargets = listSkipWorktreeFiles(repositoryRoot, newTargets);
+  const conflictingAssumeUnchangedTargets = listAssumeUnchangedFiles(repositoryRoot, newTargets);
+  const modifiedTargets = listModifiedFiles(repositoryRoot, newTargets);
 
   return {
     dryRun: options.dryRun ?? false,
@@ -288,6 +298,10 @@ function publicResult(plan: OverridePlan): OverrideResult {
 }
 
 export async function applyOverride(options: OverrideOptions): Promise<OverrideResult> {
+  return withOverrideLock(options.root, options.dryRun, () => runOverride(options));
+}
+
+async function runOverride(options: OverrideOptions): Promise<OverrideResult> {
   const plan = await planOverride(options);
   if (plan.dryRun) {
     return publicResult(plan);
@@ -317,6 +331,7 @@ export async function applyOverride(options: OverrideOptions): Promise<OverrideR
     ])].sort(),
     excludeEntries: plan.excludeEntries,
   };
+  const entries = await sharedExcludeEntries(plan.repositoryRoot, plan.scopePath, state.excludeEntries);
   await writeOverrideState(plan.repositoryRoot, state);
 
   await removePaths(plan.repositoryRoot, plan.skippedTargets);
@@ -327,7 +342,7 @@ export async function applyOverride(options: OverrideOptions): Promise<OverrideR
   }
 
   if (plan.sourceInstructionContents !== undefined) {
-    for (const fileName of OVERRIDE_FILE_NAMES) {
+    for (const fileName of INSTRUCTION_FILES) {
       await fs.writeFile(path.join(plan.root, fileName), plan.sourceInstructionContents, "utf8");
     }
   }
@@ -341,7 +356,6 @@ export async function applyOverride(options: OverrideOptions): Promise<OverrideR
     }
   }
 
-  const states = await listOverrideStates(plan.repositoryRoot);
-  await setManagedLocalExcludeEntries(plan.repositoryRoot, combineExcludeEntries(states));
+  await setManagedLocalExcludeEntries(plan.repositoryRoot, entries);
   return publicResult(plan);
 }

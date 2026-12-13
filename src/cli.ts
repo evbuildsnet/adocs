@@ -19,7 +19,7 @@ export async function main(argv: string[]): Promise<void> {
 
   program
     .name("adocs")
-    .description("Manage repository-local AGENTS.md and CLAUDE.md files.")
+    .description("Manage repository-local AGENTS.md, CLAUDE.md, and GEMINI.md files.")
     .argument("[root]", "Directory to inspect", ".")
     .option("--excluded", "Include excluded directories such as node_modules")
     .option("--json", "Output machine-readable results")

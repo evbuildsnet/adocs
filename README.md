@@ -55,7 +55,7 @@ npx adocs-cli --json
 npx adocs-cli --excluded
 ```
 
-Shows all discovered `AGENTS.md` and `CLAUDE.md` files plus known project-scoped Claude and Codex configuration. The tree shows where each artifact lives, followed by a compact semantic inventory of configured skills, agents, MCP servers, hooks, plugins, apps, and other extensions.
+Shows all discovered `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` files plus known project-scoped Claude and Codex configuration. The tree shows where each artifact lives, followed by a compact semantic inventory of configured skills, agents, MCP servers, hooks, plugins, apps, and other extensions.
 
 Excluded directories such as `node_modules` and `.git` are skipped during traversal unless `--excluded` is passed. Configuration values that may contain credentials or environment variables are never printed.
 
@@ -71,7 +71,7 @@ npx adocs-cli override --source ./agent-context ./repo --dry-run
 This command:
 
 1. Resolves the Git repository root.
-2. Finds tracked `AGENTS.md` and `CLAUDE.md` files in scope.
+2. Finds tracked `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` files in scope.
 3. Finds tracked files belonging to the documented managed artifacts below.
 4. Writes recovery state inside the repository's Git directory.
 5. Removes only those tracked files and managed artifact paths from the working tree.
@@ -83,13 +83,12 @@ This command:
 
 For safety, a first-time override is refused when a target is modified or already has a `skip-worktree` or `assume-unchanged` flag, because those conditions may hide a local customization that Git cannot recover. Active override scopes also cannot overlap as ancestor and descendant directories; restore the active scope first. Independent sibling scopes are supported.
 
-Override and restore are intentionally disabled while linked Git worktrees exist. Git shares `.git/info/exclude` between linked worktrees but keeps index flags and adocs state per worktree, so mutating an override in that situation cannot be made safely atomic. Inspection with plain `adocs` remains available.
-
 The managed paths are:
 
 ```text
 AGENTS.md
 CLAUDE.md
+GEMINI.md
 .claude/CLAUDE.md
 .claude/settings.json
 .claude/{skills,commands,agents,rules,workflows,output-styles,agent-memory,hooks}/
@@ -118,7 +117,20 @@ This follows the official [Claude project configuration](https://code.claude.com
 
 `.claude/hooks/` is treated as a conventional payload directory for hook scripts referenced by Claude settings; Claude discovers hook declarations from settings rather than automatically loading that directory.
 
-The source path must be a directory. Missing artifacts are allowed and are omitted from the override. If source `AGENTS.md` exists, its contents are written to both root `AGENTS.md` and root `CLAUDE.md` for cross-agent compatibility.
+The source path must be a directory. Missing artifacts are allowed and are omitted from the override. If source `AGENTS.md` exists, its contents are written to `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` at the target root. An untracked instruction file there must be moved aside first unless adocs created it.
+
+### Linked Git worktrees
+
+Run `override` once in each checkout you want to customize. Each worktree can use a different source, even for the same target directory.
+
+```bash
+adocs override --source ~/docs/agent-context ../feature
+adocs restore ../feature
+```
+
+Each checkout owns its files, index flags, and recovery manifests. Git shares `info/exclude`, so adocs keeps the union of all active scopes in one marked block. Restoring a scope leaves entries needed by other checkouts in place. Concurrent commands take turns updating this block. Dry runs do not acquire a lock.
+
+Restore before removing a worktree for immediate cleanup. If Git removes or prunes a worktree first, the next override or restore drops its obsolete exclusions. Legacy overrides without a manifest must be restored before adding linked worktrees.
 
 ### Restore tracked files
 
@@ -128,7 +140,7 @@ npx adocs-cli restore ./repo
 npx adocs-cli restore ./repo --dry-run
 ```
 
-This removes the exact override artifacts recorded for the target scope, clears the `skip-worktree` flags added by `adocs`, restores tracked files from `HEAD`, and removes that scope's `.git/info/exclude` entries. Overrides in independent sibling scopes remain active. If no current state or positively identified legacy override exists, restore exits without touching local files.
+This removes the exact override artifacts recorded for the target scope, clears the `skip-worktree` flags added by `adocs`, restores tracked files from `HEAD`, and removes any `.git/info/exclude` entries no longer needed by another scope or worktree. Overrides in independent sibling scopes remain active. If no current state or positively identified legacy override exists, restore exits without touching local files.
 
 `restore --dry-run` reports the exact restore and removal plan without making changes.
 

@@ -70,7 +70,7 @@ afterEach(async () => {
 });
 
 describe("override", () => {
-  test("copies source AGENTS.md into root AGENTS.md and CLAUDE.md", async () => {
+  test("copies source AGENTS.md into all three root instruction files", async () => {
     const root = await makeRepository({
       "AGENTS.md": "root agents\n",
       "packages/api/CLAUDE.md": "nested claude\n",
@@ -82,9 +82,15 @@ describe("override", () => {
     const exclude = await fs.readFile(resolveGitPath(root, "info/exclude"), "utf8");
 
     expect(result.targets).toEqual(["AGENTS.md", "packages/api/CLAUDE.md", "packages/web/AGENTS.md"]);
-    expect(result.writtenPaths).toEqual([path.join(root, "AGENTS.md"), path.join(root, "CLAUDE.md")]);
+    expect(result.writtenPaths).toEqual([
+      path.join(root, "AGENTS.md"),
+      path.join(root, "CLAUDE.md"),
+      path.join(root, "GEMINI.md"),
+    ]);
     expect(await fs.readFile(path.join(root, "AGENTS.md"), "utf8")).toBe("override contents\n");
     expect(await fs.readFile(path.join(root, "CLAUDE.md"), "utf8")).toBe("override contents\n");
+    expect(await fs.readFile(path.join(root, "GEMINI.md"), "utf8")).toBe("override contents\n");
+    expect(exclude).toContain("GEMINI.md\n");
     expect(exclude).toContain(".claude/skills/\n");
     expect(exclude).toContain(".codex/config.toml\n");
     expect(exclude).not.toContain("\n.claude/\n");
@@ -418,7 +424,77 @@ describe("override", () => {
     expect(await fs.readFile(resolveGitPath(root, "info/exclude"), "utf8")).toContain("packages/a/.claude/");
   });
 
-  test("refuses mutations with linked worktrees and cannot consume another worktree's legacy marker", async () => {
+  test("preserves an untracked Gemini file when upgrading an existing override", async () => {
+    const root = await makeRepository({ "AGENTS.md": "tracked" });
+    const source = await makeSourceDirectory({});
+    await applyOverride({ root, source });
+    await fs.writeFile(path.join(root, "GEMINI.md"), "personal");
+    await fs.writeFile(path.join(source, "AGENTS.md"), "local");
+    await expect(applyOverride({ root, source })).rejects.toThrow("untracked instruction file");
+    await restoreOverride({ root });
+    expect(await fs.readFile(path.join(root, "GEMINI.md"), "utf8")).toBe("personal");
+  });
+
+  test("restores tracked Gemini instructions and removes generated ones", async () => {
+    const root = await makeRepository({ "nested/GEMINI.md": "nested", "GEMINI.md": "root" });
+    const source = await makeSourceDirectory({ "AGENTS.md": "local" });
+    const result = await applyOverride({ root, source });
+    expect(result.targets).toEqual(["GEMINI.md", "nested/GEMINI.md"]);
+    expect(await pathExists(path.join(root, "nested/GEMINI.md"))).toBe(false);
+    expect(await fs.readFile(path.join(root, "GEMINI.md"), "utf8")).toBe("local");
+    await restoreOverride({ root });
+    expect(await fs.readFile(path.join(root, "GEMINI.md"), "utf8")).toBe("root");
+    expect(await fs.readFile(path.join(root, "nested/GEMINI.md"), "utf8")).toBe("nested");
+    expect(runGit(root, ["status", "--short"])).toBe("");
+  });
+
+  test("the same scope in two worktrees restores independently", async () => {
+    const root = await makeRepository({ "AGENTS.md": "tracked" });
+    const linked = await makeSourceDirectory({});
+    runGit(root, ["worktree", "add", "--detach", linked]);
+    const mainSource = await makeSourceDirectory({ "AGENTS.md": "main" });
+    const otherSource = await makeSourceDirectory({ "AGENTS.md": "other" });
+    const main = await applyOverride({ root, source: mainSource });
+    await expect(restoreOverride({ root: linked })).rejects.toThrow("No active adocs override");
+    const other = await applyOverride({ root: linked, source: otherSource });
+    expect(other.statePath).not.toBe(main.statePath);
+    const before = await dryRunSnapshot(linked);
+    const preview = await restoreOverride({ root, dryRun: true });
+    expect(preview.excludeEntries).toContain("GEMINI.md");
+    await restoreOverride({ root });
+    expect(await dryRunSnapshot(linked)).toEqual(before);
+    expect(await fs.readFile(path.join(linked, "AGENTS.md"), "utf8")).toBe("other");
+    expect(await fs.readFile(path.join(root, "AGENTS.md"), "utf8")).toBe("tracked");
+    expect(await pathExists(path.join(root, "GEMINI.md"))).toBe(false);
+    await restoreOverride({ root: linked });
+    expect(await fs.readFile(resolveGitPath(root, "info/exclude"), "utf8")).not.toContain(LOCAL_EXCLUDE_BEGIN);
+    expect(runGit(linked, ["ls-files", "-v"])).toBe("H AGENTS.md");
+  });
+
+  test("concurrent worktrees share only the union of active exclusions", async () => {
+    const root = await makeRepository({ "a/AGENTS.md": "a", "b/AGENTS.md": "b" });
+    const linked = await makeSourceDirectory({});
+    runGit(root, ["worktree", "add", "--detach", linked]);
+    const source = await makeSourceDirectory({ "AGENTS.md": "local" });
+    const a = path.join(root, "a");
+    const b = path.join(linked, "b");
+    const exclude = resolveGitPath(root, "info/exclude");
+    await fs.writeFile(exclude, "private.txt\n");
+    await Promise.all([applyOverride({ root: a, source }), applyOverride({ root: b, source })]);
+    const contents = await fs.readFile(exclude, "utf8");
+    expect(contents).toContain("a/GEMINI.md");
+    expect(contents).toContain("b/GEMINI.md");
+    expect(runGit(root, ["status", "--short"])).toBe("");
+    expect(runGit(linked, ["status", "--short"])).toBe("");
+    await restoreOverride({ root: b });
+    const remaining = await fs.readFile(exclude, "utf8");
+    expect(remaining).toContain("a/GEMINI.md");
+    expect(remaining).not.toContain("b/GEMINI.md");
+    await restoreOverride({ root: a });
+    expect(await fs.readFile(exclude, "utf8")).toBe("private.txt\n");
+  });
+
+  test("cannot consume another worktree's legacy marker", async () => {
     const root = await makeRepository({
       "AGENTS.md": "tracked\n",
       ".claude/settings.json": "{\"tracked\":true}\n",
@@ -430,7 +506,7 @@ describe("override", () => {
     await setManagedLocalExcludeEntries(root, ["AGENTS.md", "CLAUDE.md", ".claude/", ".codex/"]);
     const source = await makeSourceDirectory({ "AGENTS.md": "override\n" });
 
-    await expect(applyOverride({ root, source, dryRun: true })).rejects.toThrow("linked Git worktrees exist");
+    await expect(applyOverride({ root, source, dryRun: true })).rejects.toThrow("A legacy adocs override is active");
     await expect(restoreOverride({ root: linked })).rejects.toThrow("linked Git worktrees exist");
     expect(await fs.readFile(path.join(linked, ".claude/local-only.txt"), "utf8")).toBe("keep\n");
   });

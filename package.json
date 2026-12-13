@@ -1,6 +1,6 @@
 {
   "name": "adocs-cli",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Inspect and locally override repository AI instructions and project agent configuration",
   "type": "module",
   "main": "./dist/index.cjs",

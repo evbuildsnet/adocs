@@ -112,6 +112,10 @@ export function resolveRepositoryRoot(startPath: string): string {
   return runGit(["rev-parse", "--show-toplevel"], { cwd: startPath });
 }
 
+export function resolveCommonGitDirectory(root: string): string {
+  return path.resolve(root, runGit(["rev-parse", "--git-common-dir"], { cwd: root }));
+}
+
 export function assertSingleWorktree(repositoryRoot: string): void {
   const worktreeCount = runGitRaw(["worktree", "list", "--porcelain"], { cwd: repositoryRoot })
     .split(/\r?\n/)
@@ -119,7 +123,7 @@ export function assertSingleWorktree(repositoryRoot: string): void {
     .length;
   if (worktreeCount > 1) {
     throw new Error(
-      "Adocs override and restore are disabled while linked Git worktrees exist because .git/info/exclude is shared. Remove or prune the linked worktrees first.",
+      "Cannot identify the owner of a legacy override while linked Git worktrees exist. Remove or prune the linked worktrees before restoring it.",
     );
   }
 }
@@ -279,5 +283,12 @@ export async function setManagedLocalExcludeEntries(repositoryRoot: string, entr
         : "";
 
   await fs.mkdir(path.dirname(excludePath), { recursive: true });
-  await fs.writeFile(excludePath, nextContents, "utf8");
+  if (currentContents === nextContents) return;
+  const temporaryPath = `${excludePath}.adocs-${process.pid}.tmp`;
+  try {
+    await fs.writeFile(temporaryPath, nextContents, "utf8");
+    await fs.rename(temporaryPath, excludePath);
+  } finally {
+    await fs.rm(temporaryPath, { force: true });
+  }
 }
