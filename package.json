@@ -2,6 +2,10 @@
   "name": "adocs-cli",
   "version": "0.3.0",
   "description": "Inspect and locally override repository AI instructions and project agent configuration",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/evbuildsnet/adocs.git"
+  },
   "type": "module",
   "main": "./dist/index.cjs",
   "bin": {
